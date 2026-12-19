@@ -12,6 +12,8 @@ import (
 	goSync "sync"
 	"time"
 
+	extcalendarbe "github.com/hkdb/aerion/extensions/calendar/backend"
+	extcontactsbe "github.com/hkdb/aerion/extensions/contacts/backend"
 	"github.com/hkdb/aerion/internal/account"
 	"github.com/hkdb/aerion/internal/appstate"
 	"github.com/hkdb/aerion/internal/carddav"
@@ -21,8 +23,6 @@ import (
 	"github.com/hkdb/aerion/internal/credentials"
 	"github.com/hkdb/aerion/internal/database"
 	"github.com/hkdb/aerion/internal/draft"
-	extcalendarbe "github.com/hkdb/aerion/extensions/calendar/backend"
-	extcontactsbe "github.com/hkdb/aerion/extensions/contacts/backend"
 	extauth "github.com/hkdb/aerion/internal/extensions/auth"
 	extcompose "github.com/hkdb/aerion/internal/extensions/compose"
 	extmail "github.com/hkdb/aerion/internal/extensions/mail"
@@ -35,9 +35,9 @@ import (
 	"github.com/hkdb/aerion/internal/message"
 	"github.com/hkdb/aerion/internal/notification"
 	"github.com/hkdb/aerion/internal/oauth2"
+	"github.com/hkdb/aerion/internal/pgp"
 	"github.com/hkdb/aerion/internal/platform"
 	"github.com/hkdb/aerion/internal/settings"
-	"github.com/hkdb/aerion/internal/pgp"
 	"github.com/hkdb/aerion/internal/smime"
 	"github.com/hkdb/aerion/internal/sync"
 	"github.com/hkdb/aerion/internal/undo"
@@ -83,9 +83,9 @@ func ParseMailtoURL(rawURL string) *MailtoData {
 	// Split into address part and query part
 	addrPart := rest
 	queryPart := ""
-	if queryStart := strings.Index(rest, "?"); queryStart != -1 {
-		addrPart = rest[:queryStart]
-		queryPart = rest[queryStart+1:]
+	if before, after, ok := strings.Cut(rest, "?"); ok {
+		addrPart = before
+		queryPart = after
 	}
 
 	// Parse To addresses (comma-separated, URL-encoded)
@@ -94,7 +94,7 @@ func ParseMailtoURL(rawURL string) *MailtoData {
 		if err == nil {
 			addrPart = decoded
 		}
-		for _, addr := range strings.Split(addrPart, ",") {
+		for addr := range strings.SplitSeq(addrPart, ",") {
 			addr = sanitizeField(strings.TrimSpace(addr))
 			if addr == "" || !isValidEmail(addr) {
 				continue
@@ -128,7 +128,7 @@ func ParseMailtoURL(rawURL string) *MailtoData {
 		data.Body = body
 	}
 	if cc := params.Get("cc"); cc != "" {
-		for _, addr := range strings.Split(cc, ",") {
+		for addr := range strings.SplitSeq(cc, ",") {
 			addr = sanitizeField(strings.TrimSpace(addr))
 			if addr == "" || !isValidEmail(addr) {
 				continue
@@ -137,7 +137,7 @@ func ParseMailtoURL(rawURL string) *MailtoData {
 		}
 	}
 	if bcc := params.Get("bcc"); bcc != "" {
-		for _, addr := range strings.Split(bcc, ",") {
+		for addr := range strings.SplitSeq(bcc, ",") {
 			addr = sanitizeField(strings.TrimSpace(addr))
 			if addr == "" || !isValidEmail(addr) {
 				continue
@@ -238,14 +238,14 @@ type App struct {
 	// into App via its Bridge struct (declared at the top of this struct
 	// definition); the *Extension field below is the lightweight lifecycle
 	// handle the host's knownExtensions Register loop iterates.
-	authBroker       *extauth.Broker      // coreapi.Auth impl for extensions
-	mailAPI          *extmail.API         // coreapi.Mail impl wrapping core stores
-	composerAPI      *extcompose.API      // coreapi.Composer impl wrapping OpenComposerWindow
-	uiRegistry       *extui.Registry      // coreapi.UI impl: rail tabs, account-setup hooks, ...
-	contactsExt      *extcontactsbe.Extension // Contacts lifecycle handle (manifest + Register only)
-	calendarExt      *extcalendarbe.Extension // Calendar lifecycle handle (manifest + Register only)
-	knownExtensions  []coreapi.Extension      // all first-party extensions, iterated by ListExtensions
-	extensionUnregs  []coreapi.Unregister     // teardown funcs returned from each Extension.Register
+	authBroker      *extauth.Broker          // coreapi.Auth impl for extensions
+	mailAPI         *extmail.API             // coreapi.Mail impl wrapping core stores
+	composerAPI     *extcompose.API          // coreapi.Composer impl wrapping OpenComposerWindow
+	uiRegistry      *extui.Registry          // coreapi.UI impl: rail tabs, account-setup hooks, ...
+	contactsExt     *extcontactsbe.Extension // Contacts lifecycle handle (manifest + Register only)
+	calendarExt     *extcalendarbe.Extension // Calendar lifecycle handle (manifest + Register only)
+	knownExtensions []coreapi.Extension      // all first-party extensions, iterated by ListExtensions
+	extensionUnregs []coreapi.Unregister     // teardown funcs returned from each Extension.Register
 
 	// coreapi.EventBus implementation, lazily constructed on first
 	// Core.Events() call (via eventBusInitOnce). Extensions consume via
@@ -312,6 +312,10 @@ type App struct {
 	// Pending mailto: URL data (from command line)
 	PendingMailto *MailtoData
 
+	// Tray icon (.ico bytes) injected from main before wails.Run; used by the
+	// background-mode tray icon on platforms that support one.
+	TrayIcon []byte
+
 	// Full-text search indexer
 	ftsIndexer *message.FTSIndexer
 
@@ -331,7 +335,7 @@ type App struct {
 
 	// Draft IMAP sync goroutine tracking — cancel in-flight syncDraftToIMAP
 	draftSyncContexts map[string]context.CancelFunc // keyed by draft ID
-	draftSyncDone     map[string]chan struct{}       // closed when goroutine exits
+	draftSyncDone     map[string]chan struct{}      // closed when goroutine exits
 
 	// Sleep/wake detection for auto-sync on wake
 	sleepWakeMonitor platform.SleepWakeMonitor
@@ -356,6 +360,10 @@ type App struct {
 
 	// Window hidden state (background mode)
 	windowHidden bool
+
+	// System tray icon shown while background mode is active (nil where the
+	// platform has no tray support). See app/tray.go.
+	tray platform.Tray
 
 	// Paths the user chose in a save dialog this session; the post-save
 	// toast's Open file / Open folder actions may open them (#474).
@@ -634,7 +642,7 @@ func (a *App) Startup(ctx context.Context) {
 
 	// Set up sync progress callback to emit events to frontend
 	a.syncEngine.SetProgressCallback(func(progress sync.SyncProgress) {
-		wailsRuntime.EventsEmit(ctx, "sync:progress", map[string]interface{}{
+		wailsRuntime.EventsEmit(ctx, "sync:progress", map[string]any{
 			"accountId": progress.AccountID,
 			"folderId":  progress.FolderID,
 			"fetched":   progress.Fetched,
@@ -828,13 +836,16 @@ func (a *App) Startup(ctx context.Context) {
 	// Initialize system theme monitor (XDG Settings Portal on Linux)
 	a.initThemeMonitor(ctx)
 
+	// Initialize the system tray icon when background mode is enabled
+	a.initTray()
+
 	// Set up FTS progress callback to emit events to frontend
 	a.ftsIndexer.SetProgressCallback(func(folderID string, indexed, total int) {
 		percentage := 0
 		if total > 0 {
 			percentage = (indexed * 100) / total
 		}
-		wailsRuntime.EventsEmit(ctx, "fts:progress", map[string]interface{}{
+		wailsRuntime.EventsEmit(ctx, "fts:progress", map[string]any{
 			"folderId":   folderID,
 			"indexed":    indexed,
 			"total":      total,
@@ -843,7 +854,7 @@ func (a *App) Startup(ctx context.Context) {
 	})
 
 	a.ftsIndexer.SetCompleteCallback(func(folderID string) {
-		wailsRuntime.EventsEmit(ctx, "fts:complete", map[string]interface{}{
+		wailsRuntime.EventsEmit(ctx, "fts:complete", map[string]any{
 			"folderId": folderID,
 		})
 	})
@@ -853,14 +864,14 @@ func (a *App) Startup(ctx context.Context) {
 		defer recoverPanic("app", "FTS indexing")
 		time.Sleep(5 * time.Second)
 		log.Info().Msg("Starting background FTS indexing")
-		wailsRuntime.EventsEmit(ctx, "fts:indexing", map[string]interface{}{
+		wailsRuntime.EventsEmit(ctx, "fts:indexing", map[string]any{
 			"status": "started",
 		})
 		if err := a.ftsIndexer.IndexAllFolders(ctx); err != nil {
 			log.Error().Err(err).Msg("Background FTS indexing failed")
 		} else {
 			log.Info().Msg("Background FTS indexing completed")
-			wailsRuntime.EventsEmit(ctx, "fts:indexing", map[string]interface{}{
+			wailsRuntime.EventsEmit(ctx, "fts:indexing", map[string]any{
 				"status": "completed",
 			})
 		}
@@ -902,6 +913,9 @@ func (a *App) BeforeClose(ctx context.Context) bool {
 		log.Info().Msg("Window close requested, hiding to background")
 		wailsRuntime.WindowHide(a.ctx)
 		a.windowHidden = true
+		// Ensure the tray icon exists even if the setting was enabled after
+		// startup — once hidden, it's the only way back in.
+		a.startTray()
 		return true
 	}
 
@@ -957,6 +971,9 @@ func (a *App) CloseWindow() {
 		log.Info().Msg("Window close requested, hiding to background")
 		wailsRuntime.WindowHide(a.ctx)
 		a.windowHidden = true
+		// Ensure the tray icon exists even if the setting was enabled after
+		// startup — once hidden, it's the only way back in.
+		a.startTray()
 		return
 	}
 
@@ -1022,6 +1039,9 @@ func (a *App) InitiateShutdown() {
 // Shutdown is called when the app is closing
 func (a *App) Shutdown(ctx context.Context) {
 	log := logging.WithComponent("app")
+
+	// Remove the tray icon first so it never visibly outlives the app.
+	a.stopTray()
 
 	// Broadcast shutdown to all composer windows
 	if a.ipcServer != nil {

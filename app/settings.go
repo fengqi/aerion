@@ -207,6 +207,13 @@ func (a *App) SetRunBackground(enabled bool) error {
 	if err := a.settingsStore.SetRunBackground(enabled); err != nil {
 		return err
 	}
+	// Tray icon follows the setting: it's the affordance for the hidden
+	// background instance (reopen / quit).
+	if enabled {
+		a.startTray()
+	} else {
+		a.stopTray()
+	}
 	if !enabled {
 		return a.settingsStore.SetStartHidden(false)
 	}
@@ -225,6 +232,8 @@ func (a *App) SetStartHidden(enabled bool) error {
 		if err := a.settingsStore.SetRunBackground(true); err != nil {
 			return err
 		}
+		// run_background force-enabled → tray follows.
+		a.startTray()
 	}
 	return a.settingsStore.SetStartHidden(enabled)
 }
